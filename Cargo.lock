@@ -367,7 +367,7 @@ source = "git+https://github.com/dkaraush/tinyasr?rev=c2e03f26442ab2e4b9e14c3919
 
 [[package]]
 name = "tinyasr-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "serde",

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, Cursor, Write};
@@ -19,8 +19,18 @@ use symphonia::core::meta::MetadataOptions;
 use tinyasr::{DEFAULT_BEAM, Models, SAMPLE_RATE, Transcription, Vad, VadState, Word};
 
 const VAD_CHUNK: usize = 512;
+const LID_AUTODOWNLOAD_CONFIDENCE: f32 = 0.55;
+
+struct TranscribeOutcome {
+    text: String,
+    language: String,
+    missing_language: Option<String>,
+}
 
 struct Engine {
+    models_dir: PathBuf,
+    threads: usize,
+    loaded_paths: HashSet<PathBuf>,
     packs: Vec<Models>,
     vad: Vad,
     lid: Option<tinyasr::lid::Model>,
@@ -39,31 +49,6 @@ impl Engine {
         }
         let vad_bytes = fs::read(&vad_path).map_err(|e| format!("read vad: {e}"))?;
         let vad = Vad::from_onnx(&vad_bytes).map_err(|e| format!("load vad: {e}"))?;
-        let para_path = models_dir.join("tinypar.tpar");
-        let para_opt = para_path.is_file().then_some(para_path.as_path());
-
-        let mut tzf_paths: Vec<PathBuf> = fs::read_dir(models_dir)
-            .map_err(|e| format!("read {}: {e}", models_dir.display()))?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("tzf"))
-            .collect();
-        tzf_paths.sort();
-        if tzf_paths.is_empty() {
-            return Err(format!("no .tzf models in {}", models_dir.display()));
-        }
-
-        let mut packs = Vec::with_capacity(tzf_paths.len());
-        for path in tzf_paths {
-            let mut m = Models::load_file(&path, &vad_path)
-                .map_err(|e| format!("load {}: {e}", path.display()))?;
-            if let Some(p) = para_opt {
-                let _ = m.set_para_file(Some(p));
-            }
-            if threads > 1 {
-                m.set_threads(threads);
-            }
-            packs.push(m);
-        }
 
         let lid_path = models_dir.join("tinylid.bin");
         let lid = if lid_path.is_file() {
@@ -79,11 +64,60 @@ impl Engine {
             None
         };
 
-        Ok(Self {
-            packs,
+        let mut eng = Self {
+            models_dir: models_dir.to_path_buf(),
+            threads,
+            loaded_paths: HashSet::new(),
+            packs: Vec::new(),
             vad,
             lid,
             forced_lang,
+        };
+        eng.reload_packs()?;
+        Ok(eng)
+    }
+
+    fn reload_packs(&mut self) -> Result<usize, String> {
+        let vad_path = self.models_dir.join("silero_vad.onnx");
+        let para_path = self.models_dir.join("tinypar.tpar");
+        let para_opt = para_path.is_file().then_some(para_path.as_path());
+
+        let mut tzf_paths: Vec<PathBuf> = fs::read_dir(&self.models_dir)
+            .map_err(|e| format!("read {}: {e}", self.models_dir.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("tzf"))
+            .collect();
+        tzf_paths.sort();
+
+        let mut added = 0usize;
+        for path in tzf_paths {
+            if self.loaded_paths.contains(&path) {
+                continue;
+            }
+            let mut m = Models::load_file(&path, &vad_path)
+                .map_err(|e| format!("load {}: {e}", path.display()))?;
+            if let Some(p) = para_opt {
+                let _ = m.set_para_file(Some(p));
+            }
+            if self.threads > 1 {
+                m.set_threads(self.threads);
+            }
+            self.packs.push(m);
+            self.loaded_paths.insert(path);
+            added += 1;
+        }
+        Ok(added)
+    }
+
+    fn has_lang(&self, lang: &str) -> bool {
+        let want = lang.trim();
+        self.packs.iter().any(|p| {
+            p.langs().into_iter().any(|c| {
+                c.eq_ignore_ascii_case(want)
+                    || c.split(['-', '_'])
+                        .next()
+                        .is_some_and(|base| base.eq_ignore_ascii_case(want))
+            })
         })
     }
 
@@ -93,17 +127,42 @@ impl Engine {
         filename: &str,
         media_type: &str,
         lang_hint: Option<&str>,
-    ) -> Result<String, String> {
+    ) -> Result<TranscribeOutcome, String> {
         let pcm = decode_audio_16k_mono(audio, filename, media_type)?;
         if pcm.is_empty() {
-            return Ok(String::new());
+            return Ok(TranscribeOutcome {
+                text: String::new(),
+                language: String::new(),
+                missing_language: None,
+            });
         }
         let detected = self.detect_lang(&pcm, lang_hint);
-        let mut tr = self.open_transcription(detected.as_deref())?;
+        if let Some(ref lang) = detected
+            && !self.has_lang(lang)
+        {
+            return Ok(TranscribeOutcome {
+                text: String::new(),
+                language: lang.clone(),
+                missing_language: Some(lang.clone()),
+            });
+        }
+        if self.packs.is_empty() {
+            let lang = detected.unwrap_or_else(|| "en".to_string());
+            return Ok(TranscribeOutcome {
+                text: String::new(),
+                language: lang.clone(),
+                missing_language: Some(lang),
+            });
+        }
+        let (mut tr, used_lang) = self.open_transcription(detected.as_deref())?;
         tr.push(&pcm);
         tr.finish();
         let words: Vec<Word> = tr.flatten().collect();
-        Ok(format_words(&words))
+        Ok(TranscribeOutcome {
+            text: format_words(&words),
+            language: used_lang,
+            missing_language: None,
+        })
     }
 
     fn detect_lang(&self, pcm: &[f32], req_lang: Option<&str>) -> Option<String> {
@@ -114,26 +173,43 @@ impl Engine {
         {
             return Some(lang.to_string());
         }
-        let all_langs: Vec<&str> = self.packs.iter().flat_map(Models::langs).collect();
-        if all_langs.len() > 1
-            && let Some(lid) = &self.lid
-            && let Some((lang, _)) = lid.detect(pcm, &all_langs)
+        let lid = self.lid.as_ref()?;
+        let all_lid: Vec<&str> = lid
+            .languages()
+            .iter()
+            .map(String::as_str)
+            .filter(|&l| l != "other" && l != "nospeech")
+            .collect();
+        if let Some((lang, prob)) = lid.detect(pcm, &all_lid)
+            && (self.has_lang(&lang)
+                || self.packs.is_empty()
+                || prob >= LID_AUTODOWNLOAD_CONFIDENCE)
+        {
+            return Some(lang);
+        }
+        let loaded_langs: Vec<&str> = self.packs.iter().flat_map(Models::langs).collect();
+        if loaded_langs.len() > 1
+            && let Some((lang, _)) = lid.detect(pcm, &loaded_langs)
         {
             return Some(lang);
         }
         None
     }
 
-    fn open_transcription(&self, preferred: Option<&str>) -> Result<Transcription<'_>, String> {
+    fn open_transcription(
+        &self,
+        preferred: Option<&str>,
+    ) -> Result<(Transcription<'_>, String), String> {
         for candidate in preferred.into_iter().chain(["en"]) {
             for pack in &self.packs {
                 if let Ok(tr) = Transcription::new(pack, candidate, DEFAULT_BEAM) {
-                    return Ok(tr);
+                    return Ok((tr, candidate.to_string()));
                 }
             }
         }
         let fallback = self.packs[0].langs()[0];
-        Transcription::new(&self.packs[0], fallback, DEFAULT_BEAM)
+        let tr = Transcription::new(&self.packs[0], fallback, DEFAULT_BEAM)?;
+        Ok((tr, fallback.to_string()))
     }
 }
 
@@ -329,7 +405,7 @@ fn score_vad(vad: &Vad, sess: &mut VadSession, pcm16: &[u8]) -> f32 {
     sess.last_prob
 }
 
-fn run_extension(engine: &Engine) -> Result<(), String> {
+fn run_extension(engine: &mut Engine) -> Result<(), String> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
@@ -365,7 +441,19 @@ fn run_extension(engine: &Engine) -> Result<(), String> {
                     let lang = (!req.language.trim().is_empty()).then_some(req.language.as_str());
                     engine.transcribe(&audio, &req.filename, &req.media_type, lang)
                 }) {
-                Ok(text) => json!({"id": msg.id, "kind": "reply", "payload": {"text": text}}),
+                Ok(out) => json!({
+                    "id": msg.id,
+                    "kind": "reply",
+                    "payload": {
+                        "text": out.text,
+                        "language": out.language,
+                        "missing_language": out.missing_language.unwrap_or_default(),
+                    }
+                }),
+                Err(err) => json!({"id": msg.id, "kind": "reply", "error": err}),
+            },
+            "reload" => match engine.reload_packs() {
+                Ok(added) => json!({"id": msg.id, "kind": "reply", "payload": {"added": added}}),
                 Err(err) => json!({"id": msg.id, "kind": "reply", "error": err}),
             },
             "vad" => match serde_json::from_value::<VadPayload>(msg.payload)
@@ -434,10 +522,11 @@ fn main() {
         });
 
     let audio_file = env::args().nth(1);
-    let engine = Engine::load(&default_models_dir(), lang.clone(), threads).unwrap_or_else(|e| {
-        eprintln!("tinyasr-cli: {e}");
-        std::process::exit(1);
-    });
+    let mut engine =
+        Engine::load(&default_models_dir(), lang.clone(), threads).unwrap_or_else(|e| {
+            eprintln!("tinyasr-cli: {e}");
+            std::process::exit(1);
+        });
 
     if let Some(path) = audio_file {
         let data = fs::read(&path).unwrap_or_else(|e| {
@@ -445,7 +534,14 @@ fn main() {
             std::process::exit(1);
         });
         match engine.transcribe(&data, &path, "", lang.as_deref()) {
-            Ok(text) => println!("{text}"),
+            Ok(out) if out.missing_language.is_some() => {
+                eprintln!(
+                    "tinyasr-cli: no .tzf model installed for language {}",
+                    out.missing_language.unwrap_or_default()
+                );
+                std::process::exit(1);
+            }
+            Ok(out) => println!("{}", out.text),
             Err(e) => {
                 eprintln!("tinyasr-cli: {e}");
                 std::process::exit(1);
@@ -454,7 +550,7 @@ fn main() {
         return;
     }
 
-    if let Err(e) = run_extension(&engine) {
+    if let Err(e) = run_extension(&mut engine) {
         eprintln!("tinyasr-cli: {e}");
         std::process::exit(1);
     }
