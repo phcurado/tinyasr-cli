@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, Cursor, Write};
@@ -15,10 +16,13 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
-use tinyasr::{DEFAULT_BEAM, Models, SAMPLE_RATE, Transcription, Word};
+use tinyasr::{DEFAULT_BEAM, Models, SAMPLE_RATE, Transcription, Vad, VadState, Word};
+
+const VAD_CHUNK: usize = 512;
 
 struct Engine {
     packs: Vec<Models>,
+    vad: Vad,
     lid: Option<tinyasr::lid::Model>,
     forced_lang: Option<String>,
 }
@@ -33,6 +37,8 @@ impl Engine {
         if !vad_path.is_file() {
             return Err(format!("missing VAD model: {}", vad_path.display()));
         }
+        let vad_bytes = fs::read(&vad_path).map_err(|e| format!("read vad: {e}"))?;
+        let vad = Vad::from_onnx(&vad_bytes).map_err(|e| format!("load vad: {e}"))?;
         let para_path = models_dir.join("tinypar.tpar");
         let para_opt = para_path.is_file().then_some(para_path.as_path());
 
@@ -62,7 +68,6 @@ impl Engine {
         let lid_path = models_dir.join("tinylid.bin");
         let lid = if lid_path.is_file() {
             let lid_bytes = fs::read(&lid_path).map_err(|e| format!("read tinylid: {e}"))?;
-            let vad_bytes = fs::read(&vad_path).map_err(|e| format!("read vad: {e}"))?;
             let mut m = tinyasr::lid::Model::from_bytes(&lid_bytes)
                 .map_err(|e| format!("load tinylid: {e}"))?;
             let _ = m.set_vad(&vad_bytes);
@@ -76,6 +81,7 @@ impl Engine {
 
         Ok(Self {
             packs,
+            vad,
             lid,
             forced_lang,
         })
@@ -276,10 +282,58 @@ struct TranscribePayload {
     language: String,
 }
 
+#[derive(Deserialize)]
+struct VadPayload {
+    #[serde(default)]
+    session: String,
+    #[serde(default)]
+    audio: String,
+    #[serde(default)]
+    reset: bool,
+}
+
+#[derive(Default)]
+struct VadSession {
+    state: VadState,
+    pending: Vec<f32>,
+    last_prob: f32,
+}
+
+fn pcm16_le_to_f32(pcm: &[u8], out: &mut Vec<f32>) {
+    let (pairs, _) = pcm.as_chunks::<2>();
+    out.reserve(pairs.len());
+    for &pair in pairs {
+        out.push(f32::from(i16::from_le_bytes(pair)) / 32768.0);
+    }
+}
+
+fn score_vad(vad: &Vad, sess: &mut VadSession, pcm16: &[u8]) -> f32 {
+    pcm16_le_to_f32(pcm16, &mut sess.pending);
+    let mut ran = false;
+    let mut max_prob = 0.0f32;
+    let (chunks, _) = sess.pending.as_chunks::<VAD_CHUNK>();
+    let complete = chunks.len() * VAD_CHUNK;
+    for chunk in chunks {
+        let p = vad.chunk(&mut sess.state, chunk);
+        if p > max_prob {
+            max_prob = p;
+        }
+        ran = true;
+    }
+    if complete > 0 {
+        sess.pending.drain(..complete);
+    }
+    if ran {
+        sess.last_prob = max_prob;
+    }
+    sess.last_prob
+}
+
 fn run_extension(engine: &Engine) -> Result<(), String> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
+    let mut vad_sessions: HashMap<String, VadSession> = HashMap::new();
 
     writeln!(
         out,
@@ -288,6 +342,7 @@ fn run_extension(engine: &Engine) -> Result<(), String> {
             "kind": "hello",
             "payload": {
                 "name": "tinyasr",
+                "vad": true,
                 "stt": [{"id": "tinyasr", "name": "TinyASR", "description": "Offline multilingual speech-to-text"}]
             }
         })
@@ -300,20 +355,44 @@ fn run_extension(engine: &Engine) -> Result<(), String> {
         let Ok(msg) = serde_json::from_str::<HostMessage>(line.trim()) else {
             continue;
         };
-        if msg.kind != "transcribe" {
-            continue;
-        }
-        let reply = match serde_json::from_value::<TranscribePayload>(msg.payload)
-            .map_err(|e| format!("invalid payload: {e}"))
-            .and_then(|req| {
-                let audio = BASE64
-                    .decode(req.audio.trim())
-                    .map_err(|e| format!("invalid base64: {e}"))?;
-                let lang = (!req.language.trim().is_empty()).then_some(req.language.as_str());
-                engine.transcribe(&audio, &req.filename, &req.media_type, lang)
-            }) {
-            Ok(text) => json!({"id": msg.id, "kind": "reply", "payload": {"text": text}}),
-            Err(err) => json!({"id": msg.id, "kind": "reply", "error": err}),
+        let reply = match msg.kind.as_str() {
+            "transcribe" => match serde_json::from_value::<TranscribePayload>(msg.payload)
+                .map_err(|e| format!("invalid payload: {e}"))
+                .and_then(|req| {
+                    let audio = BASE64
+                        .decode(req.audio.trim())
+                        .map_err(|e| format!("invalid base64: {e}"))?;
+                    let lang = (!req.language.trim().is_empty()).then_some(req.language.as_str());
+                    engine.transcribe(&audio, &req.filename, &req.media_type, lang)
+                }) {
+                Ok(text) => json!({"id": msg.id, "kind": "reply", "payload": {"text": text}}),
+                Err(err) => json!({"id": msg.id, "kind": "reply", "error": err}),
+            },
+            "vad" => match serde_json::from_value::<VadPayload>(msg.payload)
+                .map_err(|e| format!("invalid payload: {e}"))
+                .and_then(|req| {
+                    let key = if req.session.trim().is_empty() {
+                        "default".to_string()
+                    } else {
+                        req.session.trim().to_string()
+                    };
+                    if req.reset {
+                        vad_sessions.remove(&key);
+                        return Ok(0.0f32);
+                    }
+                    let pcm = BASE64
+                        .decode(req.audio.trim())
+                        .map_err(|e| format!("invalid base64: {e}"))?;
+                    if vad_sessions.len() >= 32 && !vad_sessions.contains_key(&key) {
+                        vad_sessions.clear();
+                    }
+                    let sess = vad_sessions.entry(key).or_default();
+                    Ok(score_vad(&engine.vad, sess, &pcm))
+                }) {
+                Ok(prob) => json!({"id": msg.id, "kind": "reply", "payload": {"prob": prob}}),
+                Err(err) => json!({"id": msg.id, "kind": "reply", "error": err}),
+            },
+            _ => continue,
         };
         writeln!(out, "{reply}")
             .and_then(|()| out.flush())
@@ -452,5 +531,20 @@ mod tests {
             },
         ];
         assert_eq!(format_words(&words), "Hello world! 你好");
+    }
+
+    #[test]
+    fn converts_pcm16_le_to_f32() {
+        let mut pcm = Vec::new();
+        for s in [0i16, 16384, -16384, 32767] {
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        let mut out = Vec::new();
+        pcm16_le_to_f32(&pcm, &mut out);
+        assert_eq!(out.len(), 4);
+        assert!((out[0] - 0.0).abs() < 1e-5);
+        assert!((out[1] - 0.5).abs() < 1e-5);
+        assert!((out[2] + 0.5).abs() < 1e-5);
+        assert!((out[3] - (32767.0 / 32768.0)).abs() < 1e-5);
     }
 }
