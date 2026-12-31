@@ -1,0 +1,19 @@
+[package]
+name = "tinyasr-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "CLI for Telegram's TinyASR speech-to-text models"
+
+[dependencies]
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+symphonia = { version = "0.6", default-features = false, features = ["aac", "adpcm", "alac", "flac", "isomp4", "mp3", "ogg", "pcm", "wav"] }
+symphonia-opus = "0.1"
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "c2e03f26442ab2e4b9e14c3919a85eede2f86d84" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

@@ -1,0 +1,456 @@
+use std::env;
+use std::fs;
+use std::io::{self, BufRead, Cursor, Write};
+use std::path::{Path, PathBuf};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use serde::Deserialize;
+use serde_json::json;
+use symphonia::core::codecs::audio::AudioDecoderOptions;
+use symphonia::core::codecs::registry::CodecRegistry;
+use symphonia::core::common::Tier;
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatOptions, TrackType};
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+use tinyasr::{DEFAULT_BEAM, Models, SAMPLE_RATE, Transcription, Word};
+
+struct Engine {
+    packs: Vec<Models>,
+    lid: Option<tinyasr::lid::Model>,
+    forced_lang: Option<String>,
+}
+
+impl Engine {
+    fn load(
+        models_dir: &Path,
+        forced_lang: Option<String>,
+        threads: usize,
+    ) -> Result<Self, String> {
+        let vad_path = models_dir.join("silero_vad.onnx");
+        if !vad_path.is_file() {
+            return Err(format!("missing VAD model: {}", vad_path.display()));
+        }
+        let para_path = models_dir.join("tinypar.tpar");
+        let para_opt = para_path.is_file().then_some(para_path.as_path());
+
+        let mut tzf_paths: Vec<PathBuf> = fs::read_dir(models_dir)
+            .map_err(|e| format!("read {}: {e}", models_dir.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("tzf"))
+            .collect();
+        tzf_paths.sort();
+        if tzf_paths.is_empty() {
+            return Err(format!("no .tzf models in {}", models_dir.display()));
+        }
+
+        let mut packs = Vec::with_capacity(tzf_paths.len());
+        for path in tzf_paths {
+            let mut m = Models::load_file(&path, &vad_path)
+                .map_err(|e| format!("load {}: {e}", path.display()))?;
+            if let Some(p) = para_opt {
+                let _ = m.set_para_file(Some(p));
+            }
+            if threads > 1 {
+                m.set_threads(threads);
+            }
+            packs.push(m);
+        }
+
+        let lid_path = models_dir.join("tinylid.bin");
+        let lid = if lid_path.is_file() {
+            let lid_bytes = fs::read(&lid_path).map_err(|e| format!("read tinylid: {e}"))?;
+            let vad_bytes = fs::read(&vad_path).map_err(|e| format!("read vad: {e}"))?;
+            let mut m = tinyasr::lid::Model::from_bytes(&lid_bytes)
+                .map_err(|e| format!("load tinylid: {e}"))?;
+            let _ = m.set_vad(&vad_bytes);
+            if threads > 1 {
+                m.set_threads(threads);
+            }
+            Some(m)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            packs,
+            lid,
+            forced_lang,
+        })
+    }
+
+    fn transcribe(
+        &self,
+        audio: &[u8],
+        filename: &str,
+        media_type: &str,
+        lang_hint: Option<&str>,
+    ) -> Result<String, String> {
+        let pcm = decode_audio_16k_mono(audio, filename, media_type)?;
+        if pcm.is_empty() {
+            return Ok(String::new());
+        }
+        let detected = self.detect_lang(&pcm, lang_hint);
+        let mut tr = self.open_transcription(detected.as_deref())?;
+        tr.push(&pcm);
+        tr.finish();
+        let words: Vec<Word> = tr.flatten().collect();
+        Ok(format_words(&words))
+    }
+
+    fn detect_lang(&self, pcm: &[f32], req_lang: Option<&str>) -> Option<String> {
+        if let Some(lang) = req_lang
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(self.forced_lang.as_deref())
+        {
+            return Some(lang.to_string());
+        }
+        let all_langs: Vec<&str> = self.packs.iter().flat_map(Models::langs).collect();
+        if all_langs.len() > 1
+            && let Some(lid) = &self.lid
+            && let Some((lang, _)) = lid.detect(pcm, &all_langs)
+        {
+            return Some(lang);
+        }
+        None
+    }
+
+    fn open_transcription(&self, preferred: Option<&str>) -> Result<Transcription<'_>, String> {
+        for candidate in preferred.into_iter().chain(["en"]) {
+            for pack in &self.packs {
+                if let Ok(tr) = Transcription::new(pack, candidate, DEFAULT_BEAM) {
+                    return Ok(tr);
+                }
+            }
+        }
+        let fallback = self.packs[0].langs()[0];
+        Transcription::new(&self.packs[0], fallback, DEFAULT_BEAM)
+    }
+}
+
+fn format_words(words: &[Word]) -> String {
+    let mut out = String::new();
+    for w in words {
+        let t = w.text.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !out.is_empty() && !w.join {
+            out.push(' ');
+        }
+        out.push_str(t);
+    }
+    out
+}
+
+/// Decodes WAV, OGG/Opus, MP3, FLAC, or M4A/AAC bytes into mono 16 kHz f32 PCM.
+fn decode_audio_16k_mono(
+    audio: &[u8],
+    filename: &str,
+    media_type: &str,
+) -> Result<Vec<f32>, String> {
+    if audio.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut hint = Hint::new();
+    if let Some(ext) = Path::new(filename).extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    if let Some(mime) = media_type
+        .split(';')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        hint.mime_type(mime);
+    }
+
+    let mss = MediaSourceStream::new(Box::new(Cursor::new(audio.to_vec())), Default::default());
+    let mut format = symphonia::default::get_probe()
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .map_err(|e| format!("probe audio: {e}"))?;
+
+    let track = format
+        .default_track(TrackType::Audio)
+        .ok_or_else(|| "no audio track found".to_string())?;
+    let track_id = track.id;
+    let codec_params = track
+        .codec_params
+        .as_ref()
+        .and_then(|p| p.audio())
+        .ok_or_else(|| "missing audio codec parameters".to_string())?
+        .clone();
+    let mut sample_rate = codec_params.sample_rate.unwrap_or(SAMPLE_RATE);
+
+    let mut codecs = CodecRegistry::new();
+    symphonia::default::register_enabled_codecs(&mut codecs);
+    codecs.register_audio_decoder_at_tier::<symphonia_opus::OpusDecoder>(Tier::Fallback);
+    let mut decoder = codecs
+        .make_audio_decoder(&codec_params, &AudioDecoderOptions::default())
+        .map_err(|e| format!("create decoder: {e}"))?;
+
+    let mut mono = Vec::new();
+    let mut interleaved = Vec::<f32>::new();
+    loop {
+        let packet = match format.next_packet() {
+            Ok(Some(p)) => p,
+            Ok(None) => break,
+            Err(SymphoniaError::IoError(e)) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(e) => return Err(format!("read packet: {e}")),
+        };
+        if packet.track_id != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(d) => d,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(e) => return Err(format!("decode packet: {e}")),
+        };
+        let spec = decoded.spec();
+        if spec.rate() > 0 {
+            sample_rate = spec.rate();
+        }
+        let channels = spec.channels().count().max(1);
+        let total = decoded.samples_interleaved();
+        if total == 0 {
+            continue;
+        }
+        interleaved.resize(total, 0.0);
+        decoded.copy_to_slice_interleaved(&mut interleaved[..total]);
+        for frame in interleaved[..total].chunks(channels) {
+            mono.push(frame.iter().copied().sum::<f32>() / channels as f32);
+        }
+    }
+
+    Ok(resample_linear(&mono, sample_rate, SAMPLE_RATE))
+}
+
+fn resample_linear(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
+    if input.is_empty() || from_rate == 0 || from_rate == to_rate {
+        return input.to_vec();
+    }
+    let out_len = ((input.len() as u64 * to_rate as u64) / from_rate as u64) as usize;
+    let ratio = from_rate as f64 / to_rate as f64;
+    (0..out_len)
+        .map(|i| {
+            let pos = i as f64 * ratio;
+            let idx = pos as usize;
+            let frac = (pos - idx as f64) as f32;
+            let s0 = input[idx.min(input.len() - 1)];
+            let s1 = input[(idx + 1).min(input.len() - 1)];
+            s0 + (s1 - s0) * frac
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct HostMessage {
+    #[serde(default)]
+    id: String,
+    kind: String,
+    #[serde(default)]
+    payload: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+struct TranscribePayload {
+    #[serde(default)]
+    audio: String,
+    #[serde(default)]
+    filename: String,
+    #[serde(default)]
+    media_type: String,
+    #[serde(default)]
+    language: String,
+}
+
+fn run_extension(engine: &Engine) -> Result<(), String> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+
+    writeln!(
+        out,
+        "{}",
+        json!({
+            "kind": "hello",
+            "payload": {
+                "name": "tinyasr",
+                "stt": [{"id": "tinyasr", "name": "TinyASR", "description": "Offline multilingual speech-to-text"}]
+            }
+        })
+    )
+    .and_then(|()| out.flush())
+    .map_err(|e| format!("write hello: {e}"))?;
+
+    for line in stdin.lock().lines() {
+        let line = line.map_err(|e| format!("read stdin: {e}"))?;
+        let Ok(msg) = serde_json::from_str::<HostMessage>(line.trim()) else {
+            continue;
+        };
+        if msg.kind != "transcribe" {
+            continue;
+        }
+        let reply = match serde_json::from_value::<TranscribePayload>(msg.payload)
+            .map_err(|e| format!("invalid payload: {e}"))
+            .and_then(|req| {
+                let audio = BASE64
+                    .decode(req.audio.trim())
+                    .map_err(|e| format!("invalid base64: {e}"))?;
+                let lang = (!req.language.trim().is_empty()).then_some(req.language.as_str());
+                engine.transcribe(&audio, &req.filename, &req.media_type, lang)
+            }) {
+            Ok(text) => json!({"id": msg.id, "kind": "reply", "payload": {"text": text}}),
+            Err(err) => json!({"id": msg.id, "kind": "reply", "error": err}),
+        };
+        writeln!(out, "{reply}")
+            .and_then(|()| out.flush())
+            .map_err(|e| format!("write reply: {e}"))?;
+    }
+    Ok(())
+}
+
+fn default_models_dir() -> PathBuf {
+    if let Ok(v) = env::var("TINYASR_MODELS_DIR")
+        && !v.trim().is_empty()
+    {
+        return PathBuf::from(v.trim());
+    }
+    if let Ok(exe) = env::current_exe()
+        && let Some(voice_dir) = exe.parent().and_then(Path::parent)
+    {
+        let candidate = voice_dir.join("models").join("tinyasr");
+        if candidate.is_dir() {
+            return candidate;
+        }
+    }
+    PathBuf::from("models")
+}
+
+fn main() {
+    let lang = env::var("TINYASR_LANG")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let threads = env::var("TINYASR_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get().clamp(1, 4))
+                .unwrap_or(2)
+        });
+
+    let audio_file = env::args().nth(1);
+    let engine = Engine::load(&default_models_dir(), lang.clone(), threads).unwrap_or_else(|e| {
+        eprintln!("tinyasr-cli: {e}");
+        std::process::exit(1);
+    });
+
+    if let Some(path) = audio_file {
+        let data = fs::read(&path).unwrap_or_else(|e| {
+            eprintln!("tinyasr-cli: read {path}: {e}");
+            std::process::exit(1);
+        });
+        match engine.transcribe(&data, &path, "", lang.as_deref()) {
+            Ok(text) => println!("{text}"),
+            Err(e) => {
+                eprintln!("tinyasr-cli: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if let Err(e) = run_extension(&engine) {
+        eprintln!("tinyasr-cli: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_pcm16_wav(samples: &[i16], rate: u32, channels: u16) -> Vec<u8> {
+        let data_size = (samples.len() * 2) as u32;
+        let block_align = channels * 2;
+        let byte_rate = rate * block_align as u32;
+        let mut out = Vec::with_capacity(44 + data_size as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_size).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_size.to_le_bytes());
+        for s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn decodes_stereo_48k_wav_to_mono_16k() {
+        let mut stereo = Vec::with_capacity(96);
+        for _ in 0..48 {
+            stereo.push(16384i16);
+            stereo.push(0i16);
+        }
+        let wav = make_pcm16_wav(&stereo, 48_000, 2);
+        let pcm = decode_audio_16k_mono(&wav, "clip.wav", "audio/wav").unwrap();
+        assert_eq!(pcm.len(), 16);
+        for s in pcm {
+            assert!((s - 0.25).abs() < 1e-3, "got {s}");
+        }
+    }
+
+    #[test]
+    fn formats_joined_and_spaced_words() {
+        let words = vec![
+            Word {
+                text: "Hello".into(),
+                start: 0.0,
+                end: 0.4,
+                join: false,
+            },
+            Word {
+                text: "world!".into(),
+                start: 0.4,
+                end: 0.8,
+                join: false,
+            },
+            Word {
+                text: "你".into(),
+                start: 0.9,
+                end: 1.0,
+                join: false,
+            },
+            Word {
+                text: "好".into(),
+                start: 1.0,
+                end: 1.1,
+                join: true,
+            },
+        ];
+        assert_eq!(format_words(&words), "Hello world! 你好");
+    }
+}
